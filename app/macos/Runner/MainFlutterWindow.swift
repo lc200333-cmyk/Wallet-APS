@@ -41,6 +41,12 @@ class MainFlutterWindow: NSWindow {
           }
           self?.vaultDocuments.copy(
             uri: uri, displayName: args?["displayName"] as? String, result: result)
+        case "getVaultSourceStatus":
+          guard let uri = args?["uri"] as? String else {
+            result(nil)
+            return
+          }
+          self?.vaultDocuments.sourceStatus(uri: uri, result: result)
         case "writeSpbWallet":
           guard let uri = args?["uri"] as? String,
             let localPath = args?["localPath"] as? String
@@ -138,6 +144,28 @@ final class MacVaultDocuments {
           }
         }
       }
+    }
+  }
+
+  func sourceStatus(uri: String, result: @escaping FlutterResult) {
+    DispatchQueue.global(qos: .utility).async {
+      let status = try? Self.sourceMetadata(uri: uri)
+      DispatchQueue.main.async { result(status) }
+    }
+  }
+
+  private static func sourceMetadata(uri: String) throws -> [String: Any] {
+    let url = try resolve(uri)
+    return try withAccess(to: url) {
+      let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+      var status: [String: Any] = [:]
+      if let modified = values.contentModificationDate {
+        status["modifiedAt"] = Int64(modified.timeIntervalSince1970 * 1000)
+      }
+      if let size = values.fileSize {
+        status["size"] = size
+      }
+      return status
     }
   }
 

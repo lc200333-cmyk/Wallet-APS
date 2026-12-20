@@ -38,6 +38,7 @@ import 'widgets/workspace_section_bar.dart';
 import 'widgets/android_screen_scale.dart';
 import 'widgets/backspace_glyph.dart';
 import 'widgets/mobile_fixed_text_scale.dart';
+import 'widgets/vault_sync_indicator.dart';
 import 'widgets/workspace_geometry.dart';
 
 part 'ui/modern/modern_password.dart';
@@ -5328,6 +5329,8 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   String? message;
   String? spbWalletPath;
   String? spbWalletUri;
+  int _vaultSourceSelection = 0;
+  int _pendingVaultDocuments = 0;
   String? spbWalletDisplayPath;
   bool spbWalletWritable = true;
   bool spbWritePending = false;
@@ -5399,7 +5402,10 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   Timer? passwordUnlockDebounce;
   bool automaticUnlockInProgress = false;
   bool closingForInactivity = false;
+  Future<bool> Function()? saveEditorForInactivity;
+  ModalRoute<bool>? inactivityWarningRoute;
   bool exitInProgress = false;
+  bool _savingWorkingCopy = false;
   DateTime lastUserActivityAt = DateTime.now();
 
   List<CardTemplate> templates = builtInTemplates();
@@ -5512,13 +5518,27 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       );
     });
     try {
-      final launchWallet = await spbWalletChannel
-          .invokeMapMethod<Object?, Object?>('getLaunchWallet');
+      final launchWallet = await _loadVaultDocument('getLaunchWallet');
       if (launchWallet != null) {
         await applyExternalAndroidWallet(launchWallet);
       }
     } on MissingPluginException {
       // Widget tests and non-Android targets do not provide this channel.
+    }
+  }
+
+  Future<Map<String, Object?>?> _loadVaultDocument(
+    String method, [
+    Map<String, Object?>? arguments,
+  ]) async {
+    setState(() => _pendingVaultDocuments++);
+    try {
+      return await spbWalletChannel.invokeMapMethod<String, Object?>(
+        method,
+        arguments,
+      );
+    } finally {
+      if (mounted) setState(() => _pendingVaultDocuments--);
     }
   }
 
@@ -5650,6 +5670,9 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     if (state == AppLifecycleState.detached) {
       purgeSessionTrashFromDatabase();
     }
+    // The system Save As picker backgrounds the app. Exporting a recovery
+    // copy must not trigger another write to the original document.
+    if (_savingWorkingCopy) return;
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
@@ -5659,11 +5682,8 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     }
     if (state == AppLifecycleState.resumed) {
       final idleFor = DateTime.now().difference(lastUserActivityAt);
-      if (unlocked && idleFor >= const Duration(minutes: 8)) {
-        // Android may suspend Dart timers while an external attachment viewer
-        // is in front. Include both the lock and locked-exit intervals.
-        unawaited(exitApplication());
-      } else if (unlocked && idleFor >= const Duration(minutes: 3)) {
+      if (unlocked && idleFor >= const Duration(minutes: 3)) {
+        // Lock first even after a long suspension so any open editor is saved.
         unawaited(closeAfterInactivity());
       } else if (unlocked &&
           idleFor >= const Duration(minutes: 2, seconds: 45)) {
@@ -5982,6 +6002,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     showPassword = false;
     if (!mounted) return true;
     setState(() {
+      _vaultSourceSelection++;
       unlocked = false;
       entryMode = EntryMode.openSwl;
       mobileTemplatesOpen = false;
@@ -5995,9 +6016,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   Future<void> pickSpbWalletFile() async {
     if (usesPersistentVaultReferences) {
       try {
-        final picked = await spbWalletChannel.invokeMapMethod<String, Object?>(
-          'pickSpbWallet',
-        );
+        final picked = await _loadVaultDocument('pickSpbWallet');
         if (picked == null) return;
         final path = picked['localPath']?.toString();
         if (path == null || path.isEmpty) return;
@@ -7159,7 +7178,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   Future<void> chooseExistingVault(ExistingVault vault) async {
     try {
       if (usesPersistentVaultReferences && vault.uri != null) {
-        final copied = await spbWalletChannel.invokeMapMethod<String, Object?>(
+        final copied = await _loadVaultDocument(
           'copySpbWallet',
           {'uri': vault.uri, 'displayName': vault.title},
         );
@@ -7318,7 +7337,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
             'Изменения сохранены в рабочей копии, но не записаны в исходную '
             'базу: $error';
         setState(() => message = failure);
-        showSpbOperationMessage(failure);
+        showWorkingCopySaveError(failure);
       }
       return false;
     } finally {
@@ -10477,20 +10496,26 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   Future<void> editIconFolder([IconCatalogKind? folder]) async {
     await loadManagedIconLibrary();
     if (!mounted) return;
-    final result =
-        await showDialog<({String name, String iconId, String colorId})>(
-      context: context,
-      builder: (_) => CategoryEditorDialog(
+    await showVaultEditor<_CategoryEditorDraft, _CategoryEditorDialogState>(
+      builder: (_, key) => CategoryEditorDialog(
+        key: key,
         editing: folder != null,
         initialName: folder?.label ?? '',
         initialIconId: folder?.iconId ?? 'folder',
         initialColorId: folder?.colorId ?? 'template_white',
       ),
+      draft: (editor) => editor.buildDraft(),
+      persist: (result) => saveIconFolder(folder, result),
     );
-    if (result == null || !mounted) return;
+  }
+
+  Future<bool> saveIconFolder(
+    IconCatalogKind? folder,
+    _CategoryEditorDraft result,
+  ) async {
     if (result.name == '__delete__') {
       if (folder != null) await deleteIconFolder(folder);
-      return;
+      return true;
     }
     final updated = IconCatalogKind(
       folder?.storageKey ?? 'custom-${SpbWalletDatabase.makeId()}',
@@ -10507,11 +10532,13 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     try {
       await saveManagedIconLibraryState();
       if (mounted) setState(() => selectedIconCatalog = updated);
+      return true;
     } catch (error) {
       customIconCatalogs = previous;
       if (mounted) {
         showSpbOperationMessage('Не удалось сохранить папку: $error');
       }
+      return false;
     }
   }
 
@@ -11338,10 +11365,9 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     final appearance = templateFolderSettings
         .where((entry) => entry.name == folder && !entry.hidden)
         .firstOrNull;
-    final saved =
-        await showDialog<({String name, String iconId, String colorId})>(
-      context: context,
-      builder: (_) => CategoryEditorDialog(
+    await showVaultEditor<_CategoryEditorDraft, _CategoryEditorDialogState>(
+      builder: (_, key) => CategoryEditorDialog(
+        key: key,
         editing: folder != null,
         allowDelete: false,
         initialName: folder ?? '',
@@ -11349,8 +11375,17 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
             appearance?.iconId ?? defaultIconForCategoryPath(folder ?? ''),
         initialColorId: appearance?.colorId ?? 'template_white',
       ),
+      draft: (editor) => editor.buildDraft(),
+      persist: (saved) => saveTemplateFolder(wallet, folder, saved),
     );
-    if (saved == null || !mounted) return;
+  }
+
+  Future<bool> saveTemplateFolder(
+    SpbWalletDatabase wallet,
+    String? folder,
+    _CategoryEditorDraft saved,
+  ) async {
+    if (!ensureSpbWalletWritable()) return false;
     SessionUndoEntry? undoEntry;
     try {
       undoEntry = await captureSessionUndo(
@@ -11375,9 +11410,11 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
         if (written) message = null;
       });
       commitSessionUndo(undoEntry);
+      return true;
     } catch (error) {
       discardSessionUndo(undoEntry);
       showTemplateActionMessage('Не удалось сохранить папку шаблонов: $error');
+      return false;
     }
   }
 
@@ -14452,13 +14489,44 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     }
   }
 
-  void showSpbOperationMessage(String text) {
+  void showSpbOperationMessage(String text, {Widget? action}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(text), duration: const Duration(seconds: 3)),
+        SnackBar(
+          content: action == null
+              ? Text(text)
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(text),
+                    Align(alignment: Alignment.centerRight, child: action),
+                  ],
+                ),
+          duration: Duration(seconds: action == null ? 3 : 20),
+        ),
       );
+  }
+
+  void showWorkingCopySaveError(String failure) {
+    if (!mounted) return;
+    final wallet = spbWallet;
+    final theme = Theme.of(context);
+    showSpbOperationMessage(
+      failure,
+      action: wallet == null
+          ? null
+          : TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: theme.snackBarTheme.actionTextColor ??
+                    theme.colorScheme.inversePrimary,
+              ),
+              onPressed: () => unawaited(saveWorkingCopyAs(wallet, failure)),
+              child: const Text('Сохранить рабочую копию как…'),
+            ),
+    );
   }
 
   List<SecretItem> frequentItems() {
@@ -15503,7 +15571,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   }
 
   Future<void> exitApplication() async {
-    if (exitInProgress) return;
+    if (exitInProgress || _savingWorkingCopy) return;
     exitInProgress = true;
     try {
       lockedExitTimer?.cancel();
@@ -15512,13 +15580,8 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       lockedExitCountdownTimer = null;
       purgeSessionTrashFromDatabase();
       persistVaultState();
-      final saved = await writeBackSpbWallet(force: true);
-      if (!saved) {
-        showSpbOperationMessage(
-          'Программа не закрыта: не удалось сохранить изменения базы.',
-        );
-        return;
-      }
+      final saved = spbWallet == null || await writeBackSpbWallet(force: true);
+      if (!saved) return;
       await clearClipboardSilently();
       passwordController.clear();
       confirmController.clear();
@@ -15566,7 +15629,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       exit(0);
     } catch (error) {
       if (mounted) {
-        showSpbOperationMessage(
+        showWorkingCopySaveError(
           'Программа не закрыта: не удалось завершить сохранение базы: $error',
         );
       }
@@ -15622,7 +15685,12 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   }
 
   Future<void> showInactivityWarning() async {
-    if (!mounted || inactivityWarningVisible || closingForInactivity) return;
+    if (!mounted ||
+        inactivityWarningVisible ||
+        closingForInactivity ||
+        _savingWorkingCopy) {
+      return;
+    }
     inactivityTimer?.cancel();
     inactivityTimer = null;
     inactivityWarningVisible = true;
@@ -15643,8 +15711,9 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       updateDialog?.call(() {});
       if (inactivitySecondsRemaining <= 0) {
         inactivityCountdownTimer?.cancel();
-        if (mounted && Navigator.of(context, rootNavigator: true).canPop()) {
-          Navigator.of(context, rootNavigator: true).pop(false);
+        final route = inactivityWarningRoute;
+        if (route != null && route.isActive) {
+          route.navigator?.removeRoute(route, false);
         }
       }
     });
@@ -15653,6 +15722,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       barrierDismissible: false,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) {
+          inactivityWarningRoute = ModalRoute.of<bool>(dialogContext);
           updateDialog = setDialogState;
           if (!WalletSkinTokens.of(context).isRetro) {
             return buildModernInactivityDialog(context, dialogContext);
@@ -15718,6 +15788,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
         },
       ),
     );
+    inactivityWarningRoute = null;
     inactivityCountdownTimer?.cancel();
     inactivityCountdownTimer = null;
     inactivityWarningVisible = false;
@@ -15732,23 +15803,27 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   }
 
   Future<void> closeAfterInactivity() async {
-    if (closingForInactivity) return;
+    if (!mounted ||
+        !unlocked ||
+        closingForInactivity ||
+        exitInProgress ||
+        _savingWorkingCopy) {
+      return;
+    }
     closingForInactivity = true;
     final lockDeadline = lastUserActivityAt.add(const Duration(minutes: 3));
     final lockedAt =
         lockDeadline.isBefore(DateTime.now()) ? lockDeadline : DateTime.now();
     inactivityTimer?.cancel();
     inactivityTimer = null;
-    purgeSessionTrashFromDatabase();
-    persistVaultState();
-    final saved = await writeBackSpbWallet();
+    final warning = inactivityWarningRoute;
+    if (warning != null && warning.isActive) {
+      warning.navigator?.removeRoute(warning, false);
+    }
+    final saved = await saveBeforeInactivityLock();
     if (!saved) {
       closingForInactivity = false;
-      lastUserActivityAt = DateTime.now();
       recordUserActivity();
-      showSpbOperationMessage(
-        'Автоблокировка отменена: не удалось безопасно сохранить базу.',
-      );
       return;
     }
     await clearClipboardSilently();
@@ -15780,6 +15855,84 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) passwordFocusNode.requestFocus();
     });
+  }
+
+  Future<bool> saveBeforeInactivityLock() async {
+    try {
+      if (await saveEditorForInactivity?.call() != false) {
+        purgeSessionTrashFromDatabase();
+        persistVaultState();
+        return await writeBackSpbWallet();
+      }
+    } catch (_) {
+      // Leave the vault open if the editor or the vault could not be saved.
+    }
+    showSpbOperationMessage(
+      'Автоблокировка отменена: не удалось сохранить изменения.',
+    );
+    return false;
+  }
+
+  Future<bool> showVaultEditor<T, S extends State<StatefulWidget>>({
+    required Widget Function(BuildContext, GlobalKey<S>) builder,
+    required T? Function(S) draft,
+    required Future<bool> Function(T) persist,
+    bool barrierDismissible = true,
+  }) async {
+    final key = GlobalKey<S>();
+    final savingOnTimeout = ValueNotifier(false);
+    Future<bool>? saving;
+
+    Future<bool> saveForInactivity() async {
+      final pending = saving;
+      if (pending != null) return pending;
+      final editor = key.currentState;
+      final route = editor == null ? null : ModalRoute.of(editor.context);
+      if (editor == null || route == null || !route.isActive) return true;
+      if (!route.isCurrent) return false;
+      final value = draft(editor);
+      if (value == null) return false;
+      savingOnTimeout.value = true;
+      FocusScope.of(editor.context).unfocus();
+      try {
+        final operation = persist(value);
+        saving = operation;
+        if (!await operation) return false;
+        // The result was persisted here. Complete the dialog without a second
+        // save, while keeping an invalid or failed draft open for correction.
+        if (route.isActive) route.navigator?.removeRoute(route);
+        return true;
+      } finally {
+        saving = null;
+        if (route.isActive) savingOnTimeout.value = false;
+      }
+    }
+
+    saveEditorForInactivity = saveForInactivity;
+    try {
+      final result = await showDialog<T>(
+        context: context,
+        barrierDismissible: barrierDismissible,
+        builder: (context) => ValueListenableBuilder(
+          valueListenable: savingOnTimeout,
+          builder: (context, busy, child) => PopScope(
+            canPop: !busy,
+            child: AbsorbPointer(absorbing: busy, child: child),
+          ),
+          child: builder(context, key),
+        ),
+      );
+      if (result != null && mounted && unlocked) {
+        saving ??= persist(result);
+        return await saving!;
+      }
+      return false;
+    } finally {
+      if (identical(saveEditorForInactivity, saveForInactivity)) {
+        saveEditorForInactivity = null;
+      }
+      savingOnTimeout.dispose();
+    }
   }
 
   Widget passwordKey({
@@ -16216,6 +16369,57 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
   double get passwordWindowDesignHeight =>
       message == null && !loginHintVisible ? 642 : 702;
 
+  Widget buildPasswordVaultCaption() {
+    final tokens = skinTokens;
+    final preparing = _pendingVaultDocuments > 0;
+    return Row(
+      key: const Key('passwordVaultCaption'),
+      children: [
+        Flexible(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: selectedVaultTitle,
+                    style: TextStyle(
+                      fontWeight:
+                          tokens.isRetro ? FontWeight.bold : FontWeight.w600,
+                    ),
+                  ),
+                  if (selectedVaultModifiedText case final modified?)
+                    TextSpan(text: ', $modified'),
+                ],
+              ),
+              key: const Key('passwordPrompt'),
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 16,
+                color:
+                    tokens.isRetro ? const Color(0xff16212a) : tokens.onSurface,
+                fontWeight: FontWeight.normal,
+              ),
+            ),
+          ),
+        ),
+        if (spbWalletPath != null || recentVaults.isNotEmpty || preparing)
+          Padding(
+            padding: const EdgeInsets.only(left: 7),
+            child: VaultSyncIndicator(
+              key: ValueKey(
+                  (_vaultSourceSelection, spbWalletPath, spbWalletUri)),
+              path: spbWalletPath,
+              uri: spbWalletUri,
+              preparing: preparing,
+              channel: spbWalletChannel,
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget buildLocked() {
     final t = skinTokens;
     final retro = t.isRetro;
@@ -16310,36 +16514,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
                                   children: [
-                                    FittedBox(
-                                      fit: BoxFit.scaleDown,
-                                      alignment: Alignment.centerLeft,
-                                      child: Text.rich(
-                                        TextSpan(
-                                          children: [
-                                            TextSpan(
-                                              text: selectedVaultTitle,
-                                              style: TextStyle(
-                                                fontWeight: retro
-                                                    ? FontWeight.bold
-                                                    : FontWeight.w600,
-                                              ),
-                                            ),
-                                            if (selectedVaultModifiedText
-                                                case final modified?)
-                                              TextSpan(text: ', $modified'),
-                                          ],
-                                        ),
-                                        key: const Key('passwordPrompt'),
-                                        maxLines: 1,
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          color: retro
-                                              ? const Color(0xff16212a)
-                                              : t.onSurface,
-                                          fontWeight: FontWeight.normal,
-                                        ),
-                                      ),
-                                    ),
+                                    buildPasswordVaultCaption(),
                                     const SizedBox(height: 8),
                                     SizedBox(
                                       height: 48,
@@ -16798,24 +16973,34 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     }
     if (!ensureSpbWalletWritable()) return;
     final editing = folder != null;
-    final saved =
-        await showDialog<({String name, String iconId, String colorId})>(
-      context: context,
-      builder: (context) => CategoryEditorDialog(
+    await showVaultEditor<_CategoryEditorDraft, _CategoryEditorDialogState>(
+      builder: (context, key) => CategoryEditorDialog(
+        key: key,
         editing: editing,
         initialName: folder?.name ?? '',
         initialIconId: folder?.iconId ?? defaultIconForCategoryPath(parentPath),
         initialColorId: folder?.colorId ?? 'template_white',
       ),
+      draft: (editor) => editor.buildDraft(),
+      persist: (saved) => saveCategoryEditor(wallet, folder, parentPath, saved),
     );
-    if (saved == null) return;
+  }
+
+  Future<bool> saveCategoryEditor(
+    SpbWalletDatabase wallet,
+    CategoryTreeNode? folder,
+    String parentPath,
+    _CategoryEditorDraft saved,
+  ) async {
+    if (!ensureSpbWalletWritable()) return false;
+    final editing = folder != null;
     if (editing && saved.name == '__delete__') {
       await Future<void>.delayed(Duration.zero);
-      if (!mounted) return;
+      if (!mounted) return false;
       final confirmed = await confirmDeleteCategory(folder);
-      if (confirmed != true || !mounted) return;
+      if (confirmed != true || !mounted) return false;
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
+      if (!mounted) return false;
       SessionUndoEntry? undoEntry;
       try {
         undoEntry = await captureSessionUndo(
@@ -16844,8 +17029,9 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       } catch (error) {
         discardSessionUndo(undoEntry);
         setState(() => message = 'Не удалось удалить папку: $error');
+        return false;
       }
-      return;
+      return true;
     }
     final fullPath = [
       if (!editing && parentPath.trim().isNotEmpty) parentPath.trim(),
@@ -16856,7 +17042,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
         saved.iconId ==
             (folder.iconId ?? defaultIconForCategoryPath(folder.path)) &&
         saved.colorId == folder.colorId) {
-      return;
+      return true;
     }
     SessionUndoEntry? undoEntry;
     try {
@@ -16898,9 +17084,11 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
         if (written) message = null;
       });
       commitSessionUndo(undoEntry);
+      return true;
     } catch (error) {
       discardSessionUndo(undoEntry);
       setState(() => message = 'Не удалось сохранить папку: $error');
+      return false;
     }
   }
 
@@ -17282,12 +17470,14 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       }
       return null;
     }
-    final saved = await showDialog<SecretItem>(
-      context: context,
+    SecretItem? persisted;
+    final savedManually =
+        await showVaultEditor<SecretItem, _ItemEditorDialogState>(
       barrierDismissible: false,
-      builder: (context) => skinCardFieldsTheme(
+      builder: (context, key) => skinCardFieldsTheme(
         context,
         ItemEditorDialog(
+          key: key,
           templates: templates,
           categories: existingCategories(),
           categoryIcons: {
@@ -17310,32 +17500,38 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
                   spbWallet!.readAttachmentBytes(attachmentId),
         ),
       ),
+      draft: (editor) => editor.buildDraft(),
+      persist: (saved) async {
+        final savedId = await persistItem(saved);
+        if (savedId == null) return false;
+        persisted = itemById(savedId) ?? saved;
+        return true;
+      },
     );
-    if (!mounted || !unlocked) return null;
-    if (item != null) {
+    if (!mounted || !unlocked || closingForInactivity) return persisted;
+    if (item != null && persisted == null) {
       setState(() => selectedItemId = item.id);
     }
-    if (saved == null) return null;
-    final savedId = await persistItem(saved);
-    if (savedId == null) return null;
-    var persisted = itemById(savedId) ?? saved;
-    if (persisted.customFields.isNotEmpty && mounted && unlocked) {
-      persisted = await offerTemplateForCard(persisted);
+    var card = persisted;
+    if (card == null) return null;
+    if (savedManually && card.customFields.isNotEmpty) {
+      card = await offerTemplateForCard(card);
     }
-    if (item == null && templatesById.containsKey(persisted.templateId)) {
-      lastCreatedCardTemplateId = persisted.templateId;
+    if (item == null && templatesById.containsKey(card.templateId)) {
+      lastCreatedCardTemplateId = card.templateId;
     }
-    return persisted;
+    return card;
   }
 
   Future<SecretItem> offerTemplateForCard(SecretItem card) async {
     final source = templateFor(card.templateId);
     final fields = fieldsForItem(source, card, includeHidden: true);
-    final proposal = await showDialog<CardTemplate>(
-      context: context,
-      builder: (context) => skinCardFieldsTheme(
+    var savedCard = card;
+    await showVaultEditor<CardTemplate, _TemplateEditorDialogState>(
+      builder: (context, key) => skinCardFieldsTheme(
         context,
         TemplateEditorDialog(
+          key: key,
           fromCard: true,
           cardSourceTemplate: source,
           templateFolders: spbTemplateFolderNames,
@@ -17350,15 +17546,29 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
           ),
         ),
       ),
+      draft: (editor) => editor.buildDraft(),
+      persist: (proposal) async {
+        final updated = await saveTemplateForCard(card, source, proposal);
+        if (updated == null) return false;
+        savedCard = updated;
+        return true;
+      },
     );
-    if (proposal == null || !mounted || !unlocked) return card;
+    return savedCard;
+  }
+
+  Future<SecretItem?> saveTemplateForCard(
+    SecretItem card,
+    CardTemplate source,
+    CardTemplate proposal,
+  ) async {
     final updateExisting = proposal.id == source.id;
     if (!await saveSpbTemplateDefinition(proposal, isNew: !updateExisting)) {
-      return card;
+      return null;
     }
-    if (!mounted || !unlocked) return card;
+    if (!mounted || !unlocked) return null;
     final created = templatesById[selectedTemplateId];
-    if (created == null) return card;
+    if (created == null) return null;
     final sourceFields = proposal.fields
         .where((field) => field.id != spbDescriptionFieldId)
         .toList();
@@ -17390,7 +17600,7 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
       useTemplateView: true,
       replacedFieldIds: mapping.keys.toSet(),
     );
-    return savedId == null ? card : itemById(savedId) ?? converted;
+    return savedId == null ? null : itemById(savedId) ?? converted;
   }
 
   Future<String?> persistItem(SecretItem saved) async {
@@ -17728,19 +17938,22 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     CardTemplate? template,
     CardTemplate? draft,
   }) async {
-    final saved = await showDialog<CardTemplate>(
-      context: context,
-      builder: (context) => skinCardFieldsTheme(
+    await showVaultEditor<CardTemplate, _TemplateEditorDialogState>(
+      builder: (context, key) => skinCardFieldsTheme(
         context,
         TemplateEditorDialog(
+          key: key,
           initial: draft ?? template,
           initialCategoryPath: selectedTemplateFolder ?? '',
           templateFolders: spbTemplateFolderNames,
         ),
       ),
+      draft: (editor) => editor.buildDraft(),
+      persist: (saved) => saveSpbTemplateDefinition(
+        saved,
+        isNew: template == null,
+      ),
     );
-    if (saved == null) return;
-    await saveSpbTemplateDefinition(saved, isNew: template == null);
   }
 
   Future<void> openTemplatePreview(CardTemplate template) async {
@@ -17962,6 +18175,58 @@ class _VaultShellState extends State<VaultShell> with WidgetsBindingObserver {
     } catch (error) {
       if (!mounted) return;
       showSpbOperationMessage('Не удалось сохранить базу: $error');
+    }
+  }
+
+  Future<void> saveWorkingCopyAs(
+    SpbWalletDatabase wallet,
+    String previousFailure,
+  ) async {
+    if (_savingWorkingCopy || !unlocked || !identical(spbWallet, wallet)) {
+      return;
+    }
+    _savingWorkingCopy = true;
+    recordUserActivity();
+    ScaffoldMessenger.of(context).removeCurrentSnackBar();
+    final sourcePath = spbWalletPath ?? wallet.path;
+    final baseName = safeFileComponent(selectedVaultTitle);
+    File? snapshot;
+    try {
+      snapshot = await createTemporaryWalletSnapshot(wallet, 'working-copy');
+      if (!mounted) return;
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Сохранить рабочую копию как…',
+        fileName: '${baseName.isEmpty ? 'База' : baseName}_рабочая_копия.swl',
+        type: FileType.custom,
+        allowedExtensions: const ['swl'],
+        bytes: usesDocumentProviderVaults ? await snapshot.readAsBytes() : null,
+      );
+      if (path == null || path.trim().isEmpty) {
+        if (identical(spbWallet, wallet)) {
+          showWorkingCopySaveError(previousFailure);
+        }
+        return;
+      }
+      if (!usesDocumentProviderVaults) {
+        final targetPath =
+            path.toLowerCase().endsWith('.swl') ? path : '$path.swl';
+        if (pathsReferToSameFile(targetPath, sourcePath)) {
+          throw StateError('Выберите другой файл для рабочей копии.');
+        }
+        ensureTargetIsNotActiveVault(targetPath);
+        await copyFileAtomically(snapshot, File(targetPath));
+      }
+      showSpbOperationMessage('Рабочая копия сохранена.');
+    } catch (error) {
+      showWorkingCopySaveError('Не удалось сохранить рабочую копию: $error');
+    } finally {
+      try {
+        if (snapshot?.existsSync() == true) await snapshot!.delete();
+      } on FileSystemException {
+        // The temporary directory may already have been cleaned by the system.
+      }
+      _savingWorkingCopy = false;
+      if (mounted) recordUserActivity();
     }
   }
 }
@@ -19239,6 +19504,8 @@ class SpbGrayPickerButton extends StatelessWidget {
   }
 }
 
+typedef _CategoryEditorDraft = ({String name, String iconId, String colorId});
+
 class CategoryEditorDialog extends StatefulWidget {
   const CategoryEditorDialog({
     required this.editing,
@@ -19282,12 +19549,17 @@ class _CategoryEditorDialogState extends State<CategoryEditorDialog> {
   }
 
   void save() {
+    final value = buildDraft();
+    if (value != null) Navigator.pop(context, value);
+  }
+
+  _CategoryEditorDraft? buildDraft() {
     final value = name.text.trim();
-    if (value.isEmpty || value.contains('/')) {
+    if (value.isEmpty || value.contains('/') || value == '__delete__') {
       setState(() => invalidName = true);
-      return;
+      return null;
     }
-    Navigator.pop(context, (name: value, iconId: iconId, colorId: colorId));
+    return (name: value, iconId: iconId, colorId: colorId);
   }
 
   @override
@@ -21792,9 +22064,10 @@ class _ItemEditorDialogState extends State<ItemEditorDialog> {
   }
 
   void saveCard() {
-    Navigator.pop(
-      context,
-      SecretItem(
+    Navigator.pop(context, buildDraft());
+  }
+
+  SecretItem buildDraft() => SecretItem(
         id: widget.initial?.id ?? makeId('item'),
         templateId: templateId,
         title: title.text.trim().isEmpty ? template.name : title.text.trim(),
@@ -21811,18 +22084,16 @@ class _ItemEditorDialogState extends State<ItemEditorDialog> {
                   ? normalizeUrlInput(values[field.id]?.text ?? '')
                   : (values[field.id]?.text.trim() ?? ''),
         },
-        attachments: attachments,
+        attachments: [...attachments],
         modifiedAt: DateTime.now().toUtc(),
         hitCount: widget.initial?.hitCount ?? 0,
         iconId: iconId,
         backgroundImageBase64: backgroundImageBase64,
         spbColor: spbColor,
-        fieldOrder: fieldOrder,
-        hiddenFieldIds: hiddenFieldIds,
+        fieldOrder: [...fieldOrder],
+        hiddenFieldIds: {...hiddenFieldIds},
         customFields: [...customFields],
-      ),
-    );
-  }
+      );
 
   String get selectedCategoryValue {
     final dropdownValues = <String>{
@@ -23909,27 +24180,29 @@ class _TemplateEditorDialogState extends State<TemplateEditorDialog> {
   }
 
   void saveTemplate({bool updateCurrent = false}) {
+    final value = buildDraft(updateCurrent: updateCurrent);
+    if (value != null) Navigator.pop(context, value);
+  }
+
+  CardTemplate? buildDraft({bool updateCurrent = false}) {
     if (name.text.trim().isEmpty) {
       setState(() => invalidName = true);
-      return;
+      return null;
     }
-    Navigator.pop(
-      context,
-      CardTemplate(
-        id: widget.fromCard && updateCurrent
-            ? widget.cardSourceTemplate!.id
-            : widget.initial?.id ?? makeId('tpl'),
-        name: name.text.trim().isEmpty ? 'Новый шаблон' : name.text.trim(),
-        iconId: iconId,
-        colorId: colorId,
-        categoryPath: categoryPath,
-        spbColor: spbColor,
-        builtIn: widget.initial?.builtIn ?? false,
-        embeddedIconBase64:
-            customIconBytes == null ? null : base64Encode(customIconBytes!),
-        iconFileName: customIconFileName,
-        fields: fields.map((field) => field.toField()).toList(),
-      ),
+    return CardTemplate(
+      id: widget.fromCard && updateCurrent
+          ? widget.cardSourceTemplate!.id
+          : widget.initial?.id ?? makeId('tpl'),
+      name: name.text.trim().isEmpty ? 'Новый шаблон' : name.text.trim(),
+      iconId: iconId,
+      colorId: colorId,
+      categoryPath: categoryPath,
+      spbColor: spbColor,
+      builtIn: widget.initial?.builtIn ?? false,
+      embeddedIconBase64:
+          customIconBytes == null ? null : base64Encode(customIconBytes!),
+      iconFileName: customIconFileName,
+      fields: fields.map((field) => field.toField()).toList(),
     );
   }
 }

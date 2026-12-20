@@ -97,7 +97,11 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     } else {
                         launchWalletConsumed = true
-                        result.success(walletFromViewIntent(intent))
+                        val launchIntent = intent
+                        WALLET_IO_EXECUTOR.execute {
+                            val wallet = walletFromViewIntent(launchIntent)
+                            runOnUiThread { result.success(wallet) }
+                        }
                     }
                 }
                 "createSpbWalletDocument" -> {
@@ -111,6 +115,17 @@ class MainActivity : FlutterActivity() {
                         result.error("bad_args", "Missing uri", null)
                     } else {
                         copySpbWallet(Uri.parse(uri), displayName, result)
+                    }
+                }
+                "getVaultSourceStatus" -> {
+                    val uri = call.argument<String>("uri")
+                    if (uri == null) {
+                        result.success(null)
+                    } else {
+                        WALLET_STATUS_EXECUTOR.execute {
+                            val status = runCatching { vaultSourceStatus(Uri.parse(uri)) }.getOrNull()
+                            runOnUiThread { result.success(status) }
+                        }
                     }
                 }
                 "writeSpbWallet" -> {
@@ -394,8 +409,10 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val wallet = walletFromViewIntent(intent) ?: return
-        walletChannel?.invokeMethod("openWallet", wallet)
+        WALLET_IO_EXECUTOR.execute {
+            val wallet = walletFromViewIntent(intent) ?: return@execute
+            runOnUiThread { walletChannel?.invokeMethod("openWallet", wallet) }
+        }
     }
 
     private fun walletFromViewIntent(intent: Intent?): Map<String, Any?>? {
@@ -432,10 +449,13 @@ class MainActivity : FlutterActivity() {
         writable: Boolean = uriWritable(uri),
         persisted: Boolean = contentResolver.persistedUriPermissions.any { it.uri == uri }
     ) {
-        try {
-            result.success(copySpbWalletData(uri, knownDisplayName, writable, persisted))
-        } catch (error: Throwable) {
-            result.error("copy_failed", error.message, null)
+        WALLET_IO_EXECUTOR.execute {
+            try {
+                val wallet = copySpbWalletData(uri, knownDisplayName, writable, persisted)
+                runOnUiThread { result.success(wallet) }
+            } catch (error: Throwable) {
+                runOnUiThread { result.error("copy_failed", error.message, null) }
+            }
         }
     }
 
@@ -734,6 +754,7 @@ class MainActivity : FlutterActivity() {
         private val SQLITE_HEADER = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
         private const val RECOVERY_COPIES_PER_WALLET = 5
         private val WALLET_IO_EXECUTOR = Executors.newSingleThreadExecutor()
+        private val WALLET_STATUS_EXECUTOR = Executors.newSingleThreadExecutor()
     }
 
     private fun openFile(path: String, mimeType: String, result: MethodChannel.Result) {
@@ -818,6 +839,34 @@ class MainActivity : FlutterActivity() {
             }
         }
         return "wallet.swl"
+    }
+
+    private fun vaultSourceStatus(uri: Uri): Map<String, Any?>? {
+        if (uri.scheme == "file") {
+            val file = uri.path?.let(::File) ?: return null
+            if (!file.isFile) return null
+            return mapOf("modifiedAt" to file.lastModified(), "size" to file.length())
+        }
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            OpenableColumns.SIZE,
+            DocumentsContract.Document.COLUMN_FLAGS
+        )
+        return contentResolver.query(uri, columns, null, null, null).use { cursor ->
+            if (cursor == null || !cursor.moveToFirst()) return@use null
+            fun read(column: String): Long? {
+                val index = cursor.getColumnIndex(column)
+                return if (index < 0 || cursor.isNull(index)) null else cursor.getLong(index)
+            }
+            val flags = read(DocumentsContract.Document.COLUMN_FLAGS)?.toInt() ?: 0
+            val partial = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                (flags and DocumentsContract.Document.FLAG_PARTIAL) != 0
+            mapOf(
+                "modifiedAt" to read(DocumentsContract.Document.COLUMN_LAST_MODIFIED)?.takeIf { it > 0 },
+                "size" to read(OpenableColumns.SIZE)?.takeIf { it >= 0 },
+                "partial" to partial
+            )
+        }
     }
 
     private fun lastModified(uri: Uri): Long {
