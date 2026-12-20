@@ -8,7 +8,7 @@ README and `docs/user-guide/`; Docker packaging details remain in [builds](build
 
 1. Inspect `git status --short`, `git branch -av` and `git log -5 --oneline`.
    Do not mix the old local HEAD, cached remote and unsaved user work.
-2. Use Flutter **3.44.7 / Dart 3.12.2**, matching the locally verified SDK and
+2. Use Flutter **3.50.3 / Dart 3.14.3**, matching the
    new CI pin. The manifest's Dart lower bound is not proof older SDKs compile.
 3. Install Node 22 for packaging checks; there are no npm runtime dependencies
    in the current package manifest. Use `npm ci` if dependencies are later added.

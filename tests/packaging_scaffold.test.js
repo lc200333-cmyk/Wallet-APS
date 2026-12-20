@@ -118,7 +118,7 @@ assert.match(read('app/lib/app_version.dart'), /currentAppVersion = '\d+\.\d+\.\
 const dockerfile = read('docker/build-env/Dockerfile');
 [
   'FROM mirror.gcr.io/library/ubuntu:24.04',
-  'ARG FLUTTER_VERSION=3.44.7',
+  'ARG FLUTTER_VERSION=3.50.3',
   'ANDROID_HOME=/opt/android-sdk',
   'FLUTTER_HOME=/opt/flutter',
   'libgtk-3-dev',
@@ -153,7 +153,7 @@ const compose = read('docker-compose.yml');
 const linuxDebDockerfile = read('docker/linux-deb/Dockerfile');
 [
   'FROM mirror.gcr.io/library/ubuntu:20.04',
-  'ARG FLUTTER_VERSION=3.44.7',
+  'ARG FLUTTER_VERSION=3.50.3',
   'FLUTTER_HOME=/opt/flutter',
   'libgtk-3-dev',
   'libwebp-dev',
