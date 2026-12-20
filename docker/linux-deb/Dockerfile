@@ -1,7 +1,7 @@
 FROM mirror.gcr.io/library/ubuntu:20.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG FLUTTER_VERSION=3.44.7
+ARG FLUTTER_VERSION=3.44.9
 
 ENV FLUTTER_HOME=/opt/flutter \
     PUB_CACHE=/root/.pub-cache \

@@ -20,7 +20,7 @@ RUN apt-get update \
       zip \
     && rm -rf /var/lib/apt/lists/*
 
-ARG FLUTTER_VERSION=3.44.7
+ARG FLUTTER_VERSION=3.44.9
 
 RUN git init /opt/flutter \
     && git -C /opt/flutter remote add origin https://github.com/flutter/flutter.git \

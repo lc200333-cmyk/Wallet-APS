@@ -2,7 +2,7 @@ FROM mirror.gcr.io/library/ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ANDROID_CMDLINE_TOOLS_VERSION=11076708
-ARG FLUTTER_VERSION=3.44.7
+ARG FLUTTER_VERSION=3.44.9
 
 ENV ANDROID_HOME=/opt/android-sdk \
     ANDROID_SDK_ROOT=/opt/android-sdk \
